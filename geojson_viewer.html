@@ -1,0 +1,523 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>IXAC41 推計震度分布図 GeoJSON 表示（計測震度0.1刻み）</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<script src="https://unpkg.com/maplibre-gl@4/dist/maplibre-gl.js"></script>
+<link href="https://unpkg.com/maplibre-gl@4/dist/maplibre-gl.css" rel="stylesheet">
+<style>
+  html, body { margin:0; height:100%; font-family:sans-serif; }
+  #map { position:absolute; inset:0; }
+  #panel {
+    position:absolute; top:10px; left:10px; z-index:2; width:300px;
+    background:rgba(255,255,255,.94); padding:10px 12px; border-radius:6px;
+    font-size:13px; line-height:1.6; box-shadow:0 1px 4px rgba(0,0,0,.3);
+  }
+  #panel button, #panel label.file-btn {
+    display:inline-block; margin-right:4px; cursor:pointer;
+    border:1px solid #999; border-radius:4px; padding:2px 10px;
+    background:#f5f5f5; font-size:13px;
+  }
+  #panel label.file-btn:hover { background:#e8e8e8; }
+  #panel button.mode-btn.active { background:#1e64c8; color:#fff; border-color:#1e64c8; }
+  #file-input { display:none; }
+  #legend-bar { height:14px; border:1px solid rgba(0,0,0,.3); margin-top:6px; }
+  #legend-ticks { position:relative; height:16px; font-size:11px; }
+  #legend-ticks span { position:absolute; transform:translateX(-50%); }
+  #legend-classes { position:relative; height:16px; font-size:11px; color:#444; }
+  #legend-classes span { position:absolute; transform:translateX(-50%); white-space:nowrap; }
+  #status { margin-top:4px; word-break:break-all; }
+  #status.error { color:#c00; }
+  #license { margin-top:8px; padding-top:8px; border-top:1px solid #ccc;
+             font-size:11px; color:#333; line-height:1.5; }
+  #drop-overlay {
+    position:absolute; inset:0; z-index:3; display:none;
+    background:rgba(30,100,200,.25); border:4px dashed #1e64c8;
+    box-sizing:border-box; pointer-events:none;
+    align-items:center; justify-content:center;
+    font-size:22px; font-weight:bold; color:#0b3d7a;
+    text-shadow:0 1px 2px rgba(255,255,255,.8);
+  }
+  body.dragging #drop-overlay { display:flex; }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="drop-overlay">GeoJSONファイルをドロップして表示</div>
+<div id="panel">
+  <div><b>推計震度分布図</b>（IXAC41 GeoJSON表示）</div>
+  <div id="mode-desc">計測震度0.1刻み（グラデーション）で色分け</div>
+  <div>
+    色分け:
+    <button type="button" id="mode-gradient" class="mode-btn active" aria-pressed="true">グラデーション</button><button type="button" id="mode-class" class="mode-btn" aria-pressed="false">階級</button>
+  </div>
+  <div>
+    <label class="file-btn" for="file-input">GeoJSONファイルを選択</label>
+    <input type="file" id="file-input" accept=".geojson,.json,application/geo+json,application/json">
+  </div>
+  <div>または、このページにGeoJSONファイル（result.geojson等）をドラッグ＆ドロップしてください。</div>
+  <div id="legend-bar"></div>
+  <div id="legend-ticks"></div>
+  <div id="legend-classes"></div>
+  <div id="status">GeoJSON未読み込みです。ファイルを選択するか、ドラッグ＆ドロップしてください。</div>
+  <div id="license">
+    配色：「Kiwi Monitor カラースキーム 第3版」（作者：こんぽさん
+    <a href="https://kiwimonitor.amebaownd.com/" target="_blank" rel="noopener">Kiwi Monitor公式サイト</a>）
+    に基づく配色を、<span id="license-mode">計測震度0.1刻みに補間（補完）して</span>使用しています。
+  </div>
+</div>
+<script>
+// 階級震度の代表点（計測震度の中心値 → 色）。
+// 「Kiwi Monitor カラースキーム 第3版」配色一覧（2022年8月17日現在）の公式値。
+// 公式一覧に震度0は無いため、アンカーは震度1から（表示範囲は3.5〜なので影響なし）。
+const ANCHORS = [
+  [1.0, '#3C5A82'],  // 震度1
+  [2.0, '#1E82E6'],  // 震度2
+  [3.0, '#78E6DC'],  // 震度3
+  [4.0, '#FFFF96'],  // 震度4
+  [4.7, '#FFD200'],  // 震度5弱
+  [5.2, '#FF9600'],  // 震度5強
+  [5.7, '#F03200'],  // 震度6弱
+  [6.2, '#BE0000'],  // 震度6強
+  [6.7, '#8C0028'],  // 震度7
+];
+const MIN_I = 3.5, MAX_I = 6.9;  // 表示範囲（IXAC41は震度4以上が対象）
+
+function hexToRgb(hex) {
+  return [parseInt(hex.slice(1,3),16), parseInt(hex.slice(3,5),16), parseInt(hex.slice(5,7),16)];
+}
+function colorAt(v) {
+  if (v <= ANCHORS[0][0]) return ANCHORS[0][1];
+  for (let i = 1; i < ANCHORS.length; i++) {
+    if (v <= ANCHORS[i][0]) {
+      const [v0, c0] = ANCHORS[i-1], [v1, c1] = ANCHORS[i];
+      const t = (v - v0) / (v1 - v0);
+      const a = hexToRgb(c0), b = hexToRgb(c1);
+      const rgb = a.map((x, k) => Math.round(x + (b[k] - x) * t));
+      return '#' + rgb.map(x => x.toString(16).padStart(2,'0')).join('');
+    }
+  }
+  return ANCHORS[ANCHORS.length-1][1];
+}
+
+// 0.1刻みの色表を作り、MapLibre の step 式で離散的に色分けする（グラデーション）
+const STEPS = [];
+for (let v = MIN_I; v <= MAX_I + 1e-9; v += 0.1) {
+  STEPS.push([Math.round(v * 10) / 10, colorAt(Math.round(v * 10) / 10)]);
+}
+const fillColorGradient = ['step', ['get', 'intensity'], 'rgba(0,0,0,0)'];
+for (const [v, color] of STEPS) fillColorGradient.push(v, color);
+
+// 階級震度ごとの色（公式色そのまま。計測震度の階級範囲の下限で切り替える）
+const CLASSES = [
+  [3.5, '#FFFF96', '震度4'],
+  [4.5, '#FFD200', '5弱'],
+  [5.0, '#FF9600', '5強'],
+  [5.5, '#F03200', '6弱'],
+  [6.0, '#BE0000', '6強'],
+  [6.5, '#8C0028', '7'],
+];
+const fillColorClass = ['step', ['get', 'intensity'], 'rgba(0,0,0,0)'];
+for (const [v, color] of CLASSES) fillColorClass.push(v, color);
+
+// 色分け方式: 'gradient'（0.1刻み補間） / 'class'（階級ごと）
+let colorMode = 'gradient';
+const fillColorFor = mode => mode === 'class' ? fillColorClass : fillColorGradient;
+
+// 凡例: 方式に応じてバーの色と階級名の位置を切り替える
+const pos = v => `${(v - MIN_I) / (MAX_I - MIN_I) * 100}%`;
+function renderLegend() {
+  const bar = document.getElementById('legend-bar');
+  if (colorMode === 'class') {
+    // 階級範囲の幅に比例した区切り（ハードストップ）のバー
+    const stops = [];
+    CLASSES.forEach(([v, color], i) => {
+      const end = i + 1 < CLASSES.length ? CLASSES[i + 1][0] : MAX_I;
+      stops.push(`${color} ${pos(v)}`, `${color} ${pos(end)}`);
+    });
+    bar.style.background = `linear-gradient(to right, ${stops.join(',')})`;
+    document.getElementById('legend-classes').innerHTML =
+      CLASSES.map(([v, , label], i) => {
+        const end = i + 1 < CLASSES.length ? CLASSES[i + 1][0] : MAX_I;
+        return `<span style="left:${pos((v + end) / 2)}">${label}</span>`;
+      }).join('');
+  } else {
+    bar.style.background =
+      `linear-gradient(to right, ${STEPS.map(([,c]) => c).join(',')})`;
+    document.getElementById('legend-classes').innerHTML =
+      [[4.0,'震度4'],[4.7,'5弱'],[5.2,'5強'],[5.7,'6弱'],[6.2,'6強'],[6.7,'7']]
+        .map(([v,label]) => `<span style="left:${pos(v)}">${label}</span>`).join('');
+  }
+  document.getElementById('legend-ticks').innerHTML =
+    [3.5,4.0,4.5,5.0,5.5,6.0,6.5].map(v =>
+      `<span style="left:${pos(v)}">${v.toFixed(1)}</span>`).join('');
+}
+renderLegend();
+
+const map = new maplibregl.Map({
+  container: 'map',
+  center: [137.5, 37.5],
+  zoom: 5,
+  // 軽量化: タイルのフェードインアニメーションを止めて不要な再描画を減らす。
+  fadeDuration: 0,
+  // 軽量化: 高DPI環境で描画ピクセル数が増えすぎないよう上限を2に抑える
+  // （31万ポリゴンの塗りはフィルレートに効くため。DPR 2以下では従来どおり）。
+  pixelRatio: Math.min(window.devicePixelRatio || 1, 2),
+  style: {
+    version: 8,
+    sources: {
+      gsi_pale: {
+        type: 'raster',
+        // 地理院地図 淡色地図（地理院タイル）
+        tiles: ['https://cyberjapandata.gsi.go.jp/xyz/pale/{z}/{x}/{y}.png'],
+        tileSize: 256,
+        minzoom: 0,
+        maxzoom: 18,
+        attribution:
+          '<a href="https://maps.gsi.go.jp/development/ichiran.html" target="_blank" rel="noopener">地理院タイル</a>',
+      },
+    },
+    layers: [{ id: 'gsi_pale', type: 'raster', source: 'gsi_pale' }],
+  },
+});
+map.addControl(new maplibregl.NavigationControl());
+
+const statusEl = document.getElementById('status');
+function setStatus(text, isError) {
+  statusEl.textContent = text;
+  statusEl.classList.toggle('error', !!isError);
+}
+
+// ---------------------------------------------------------------------------
+// 表示の軽量化と「縮小するとメッシュが消える」問題への対策
+//
+// 【縮小時に消える原因】
+// MapLibreのGeoJSONソースは内部でgeojson-vtによりベクタータイル化され、
+// ズームごとにDouglas-Peucker簡略化と小ポリゴンの除外が行われる。
+// 既定のtolerance=0.375（画面px相当）がその閾値である。
+// IXAC41の250mメッシュは画面上で z8:約1.1×0.9px、z7:約0.57×0.46px しかなく、
+// 矩形の角から対角線までの距離はz7で約0.36pxと閾値0.375pxを下回るため、
+// 角の点が簡略化で落とされて対角線状の面積0のリングになり、塗りが消える。
+// さらに縮小すると面積自体が閾値以下になり、リングごと除外される。
+// なお既定maxzoom=18（詳細を保持する上限ズーム）やbuffer=128（タイル端の余白）は
+// 低ズーム側の簡略化閾値を変えないので、この消失の原因ではない。
+//
+// 【対策】
+// 1. tolerance: 0 で簡略化・小ポリゴン除外を止める。矩形メッシュは4隅しか
+//    頂点がなく、簡略化で減らせる点が元々ないため、高ズーム側の頂点数は増えない。
+// 2. ただしtolerance:0のまま縮小すると31万ポリゴン全部を1枚のタイルに
+//    詰めて描くことになり重い。そこで z<8 では約2km四方（250mメッシュ8×8）に
+//    集約した補助レイヤー（セル内の最大計測震度で色分け）に切り替え、
+//    メッシュ本体のレイヤーはminzoom:8にする。集約セルは実データで
+//    315,559メッシュ→約5,900セル（約1/54）になる。
+// 3. buffer: 128→16。既定ではタイルの上下左右に1/4タイル分の余白が付き、
+//    処理対象面積が約2.25倍になる。塗りだけのレイヤーでは線の結合や
+//    シンボルのはみ出しがないため16pxで足り、対象面積は約1.13倍まで減る。
+//    塗りだけのレイヤーではタイル端の余白は最小限で足りる。
+// 4. maxzoom: 18→14。タイル生成はz14までで、z15以上はz14タイルの拡大表示
+//    （オーバーズーム）になる。メッシュの辺は直線なので形は変わらず、
+//    座標の量子化誤差もz18時点で最大約0.5px程度。深いズームの
+//    タイルインデックス構築・保持コストを減らせる。
+// 5. fill-antialias: false。既定では塗りの縁に1pxのフェザリング用
+//    アウトライン形状が追加生成され、余分な描画パスが走る。隣り合う
+//    メッシュは辺を共有して画面を隙間なく分割するので、無効化しても
+//    境界に隙間は出にくく、半透明の縁同士が重なって濃くなる問題も避けられる。
+// ---------------------------------------------------------------------------
+const MAIN_LAYER = 'ixac41-fill';
+const AGG_LAYER = 'ixac41-agg-fill';
+const AGG_MAX_ZOOM = 8;               // これ未満は集約レイヤー、以上はメッシュ本体
+const AGG_CELL_W = 0.025;             // 経度方向: 250mメッシュ(0.003125°)×8 ≒ 2.3km
+const AGG_CELL_H = 1 / 60;            // 緯度方向: 250mメッシュ(1/480°)×8 ≒ 1.9km
+const EMPTY_FC = { type: 'FeatureCollection', features: [] };
+let layersReady = false;
+let useAggregated = false;            // 現在のデータで集約レイヤーを使っているか
+
+// GeoJSON全体の範囲（bounds）と件数を数え、あわせて集約セルも作る。
+// 軽量化: 座標ごとの再帰・関数呼び出しをやめ、ポリゴンの外側リングだけを
+// 直接ループする（穴は外側リングの内側にあるのでboundsに影響しない）。
+// 全体boundsの更新も座標ごとではなくポリゴンごとに1回で済ませる。
+// 集約も同じ1回の走査で作るので、追加の全件スキャンは発生しない。
+function analyzeGeoJson(geojson) {
+  let minLon = Infinity, minLat = Infinity, maxLon = -Infinity, maxLat = -Infinity;
+  let featureCount = 0, polygonCount = 0, intensityPolygonCount = 0;
+  const sampleW = [], sampleH = [];   // 代表的なポリゴン寸法（集約可否の判定用）
+  const aggCells = new Map();
+  let aggOverflow = false;
+
+  function addAgg(centerLon, centerLat, intensity) {
+    if (aggOverflow) return;
+    const ix = Math.floor(centerLon / AGG_CELL_W);
+    const iy = Math.floor(centerLat / AGG_CELL_H);
+    const key = ix + ',' + iy;
+    const cell = aggCells.get(key);
+    if (cell) {
+      if (intensity > cell.intensity) cell.intensity = intensity;
+      cell.count += 1;
+    } else if (aggCells.size >= 50000) {
+      // 集約しても減らないデータ（広範囲・非メッシュ等）は集約を諦める
+      aggOverflow = true;
+      aggCells.clear();
+    } else {
+      aggCells.set(key, { ix, iy, intensity, count: 1 });
+    }
+  }
+
+  // ポリゴン1個分（外側リング）: bounds・寸法サンプル・集約をまとめて処理
+  function processRing(ring, intensity) {
+    let rMinLon = Infinity, rMinLat = Infinity, rMaxLon = -Infinity, rMaxLat = -Infinity;
+    for (let i = 0; i < ring.length; i++) {
+      const lon = ring[i][0], lat = ring[i][1];
+      if (lon < rMinLon) rMinLon = lon;
+      if (lon > rMaxLon) rMaxLon = lon;
+      if (lat < rMinLat) rMinLat = lat;
+      if (lat > rMaxLat) rMaxLat = lat;
+    }
+    if (!isFinite(rMinLon)) return;
+    polygonCount += 1;
+    if (rMinLon < minLon) minLon = rMinLon;
+    if (rMaxLon > maxLon) maxLon = rMaxLon;
+    if (rMinLat < minLat) minLat = rMinLat;
+    if (rMaxLat > maxLat) maxLat = rMaxLat;
+    if (sampleW.length < 1000) {
+      sampleW.push(rMaxLon - rMinLon);
+      sampleH.push(rMaxLat - rMinLat);
+    }
+    if (typeof intensity === 'number' && isFinite(intensity)) {
+      intensityPolygonCount += 1;
+      addAgg((rMinLon + rMaxLon) / 2, (rMinLat + rMaxLat) / 2, intensity);
+    }
+  }
+
+  // Point / LineString等（このページの主対象ではない）の座標走査。再帰は使わない。
+  function processCoords(coords) {
+    const stack = [coords];
+    while (stack.length > 0) {
+      const c = stack.pop();
+      if (typeof c[0] === 'number') {
+        if (c[0] < minLon) minLon = c[0];
+        if (c[0] > maxLon) maxLon = c[0];
+        if (c[1] < minLat) minLat = c[1];
+        if (c[1] > maxLat) maxLat = c[1];
+      } else {
+        for (let i = 0; i < c.length; i++) stack.push(c[i]);
+      }
+    }
+  }
+
+  function processGeometry(geom, intensity) {
+    if (!geom) return;
+    if (geom.type === 'Polygon') {
+      if (geom.coordinates && geom.coordinates[0]) processRing(geom.coordinates[0], intensity);
+    } else if (geom.type === 'MultiPolygon') {
+      const polys = geom.coordinates || [];
+      for (let i = 0; i < polys.length; i++) {
+        if (polys[i] && polys[i][0]) processRing(polys[i][0], intensity);
+      }
+    } else if (geom.type === 'GeometryCollection') {
+      const geoms = geom.geometries || [];
+      for (let i = 0; i < geoms.length; i++) processGeometry(geoms[i], intensity);
+    } else if (geom.coordinates) {
+      processCoords(geom.coordinates);
+    }
+  }
+
+  if (geojson.type === 'FeatureCollection') {
+    featureCount = geojson.features.length;
+    for (let i = 0; i < geojson.features.length; i++) {
+      const f = geojson.features[i];
+      processGeometry(f.geometry, f.properties ? f.properties.intensity : undefined);
+    }
+  } else if (geojson.type === 'Feature') {
+    featureCount = 1;
+    processGeometry(geojson.geometry,
+      geojson.properties ? geojson.properties.intensity : undefined);
+  } else if (geojson.type && geojson.coordinates) {
+    featureCount = 1;
+    processGeometry(geojson, undefined);
+  } else {
+    throw new Error('GeoJSONの形式（FeatureCollection / Feature / Geometry）ではありません');
+  }
+  if (!isFinite(minLon)) throw new Error('座標が見つかりませんでした');
+
+  const median = (arr) => {
+    if (arr.length === 0) return Infinity;
+    const s = arr.slice().sort((a, b) => a - b);
+    return s[Math.floor(s.length / 2)];
+  };
+  // 集約を使う条件: 件数が多く、集約で十分減り、ほぼ全ポリゴンに震度があり、
+  // ポリゴン自体が集約セルより十分小さい（メッシュ状データである）こと。
+  // 条件を満たさないデータは従来どおり全ズームで本体をそのまま表示する。
+  const useAgg = !aggOverflow
+    && polygonCount > 30000
+    && aggCells.size > 0
+    && aggCells.size < polygonCount / 4
+    && intensityPolygonCount >= polygonCount * 0.9
+    && median(sampleW) <= AGG_CELL_W / 2
+    && median(sampleH) <= AGG_CELL_H / 2;
+
+  let aggregated = EMPTY_FC;
+  if (useAgg) {
+    const features = [];
+    for (const cell of aggCells.values()) {
+      const x0 = cell.ix * AGG_CELL_W, y0 = cell.iy * AGG_CELL_H;
+      const x1 = x0 + AGG_CELL_W, y1 = y0 + AGG_CELL_H;
+      features.push({
+        type: 'Feature',
+        properties: { intensity: cell.intensity, meshCount: cell.count },
+        geometry: {
+          type: 'Polygon',
+          coordinates: [[[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]],
+        },
+      });
+    }
+    aggregated = { type: 'FeatureCollection', features };
+  }
+
+  return {
+    bounds: [[minLon, minLat], [maxLon, maxLat]],
+    featureCount, polygonCount,
+    useAggregated: useAgg,
+    aggregated,
+    aggCellCount: useAgg ? aggCells.size : 0,
+  };
+}
+
+let mapLoaded = false;
+let pending = null;  // 地図読み込み前にファイルが選ばれた場合の保留データ
+
+function ensureLayers() {
+  if (layersReady) return;
+  // 設定の理由は上の「表示の軽量化と…」コメント参照
+  map.addSource('ixac41', {
+    type: 'geojson', data: EMPTY_FC,
+    tolerance: 0, buffer: 16, maxzoom: 14,
+  });
+  map.addSource('ixac41-agg', {
+    type: 'geojson', data: EMPTY_FC,
+    tolerance: 0, buffer: 16, maxzoom: AGG_MAX_ZOOM,
+  });
+  map.addLayer({
+    id: AGG_LAYER, type: 'fill', source: 'ixac41-agg', maxzoom: AGG_MAX_ZOOM,
+    paint: { 'fill-color': fillColorFor(colorMode), 'fill-opacity': 0.8, 'fill-antialias': false },
+  });
+  map.addLayer({
+    id: MAIN_LAYER, type: 'fill', source: 'ixac41', minzoom: AGG_MAX_ZOOM,
+    paint: { 'fill-color': fillColorFor(colorMode), 'fill-opacity': 0.8, 'fill-antialias': false },
+  });
+  layersReady = true;
+}
+
+function showGeoJson(geojson, label) {
+  const info = analyzeGeoJson(geojson);
+  ensureLayers();
+  useAggregated = info.useAggregated;
+  map.getSource('ixac41').setData(geojson);
+  map.getSource('ixac41-agg').setData(info.aggregated);
+  // 集約を使わないデータでは本体を全ズームで表示する
+  map.setLayerZoomRange(MAIN_LAYER, useAggregated ? AGG_MAX_ZOOM : 0, 24);
+  map.setLayoutProperty(AGG_LAYER, 'visibility', useAggregated ? 'visible' : 'none');
+  map.fitBounds(info.bounds, { padding: 30, duration: 0 });
+  setStatus(
+    `${label} を表示中（Feature ${info.featureCount.toLocaleString()}件 / ` +
+    `ポリゴン ${info.polygonCount.toLocaleString()}件` +
+    (useAggregated
+      ? `／縮小時は約2km四方・${info.aggCellCount.toLocaleString()}セルに集約表示`
+      : '') +
+    '）');
+}
+
+// 色分け方式の切り替え（グラデーション / 階級）
+function setColorMode(mode) {
+  colorMode = mode;
+  document.getElementById('mode-gradient').classList.toggle('active', mode === 'gradient');
+  document.getElementById('mode-gradient').setAttribute('aria-pressed', String(mode === 'gradient'));
+  document.getElementById('mode-class').classList.toggle('active', mode === 'class');
+  document.getElementById('mode-class').setAttribute('aria-pressed', String(mode === 'class'));
+  document.getElementById('mode-desc').textContent = mode === 'class'
+    ? '階級震度ごとに色分け'
+    : '計測震度0.1刻み（グラデーション）で色分け';
+  document.getElementById('license-mode').textContent = mode === 'class'
+    ? '階級震度ごとの公式色で'
+    : '計測震度0.1刻みに補間（補完）して';
+  renderLegend();
+  if (layersReady) {
+    map.setPaintProperty(MAIN_LAYER, 'fill-color', fillColorFor(mode));
+    map.setPaintProperty(AGG_LAYER, 'fill-color', fillColorFor(mode));
+  }
+}
+document.getElementById('mode-gradient').addEventListener('click', () => setColorMode('gradient'));
+document.getElementById('mode-class').addEventListener('click', () => setColorMode('class'));
+
+async function loadFile(file) {
+  if (!file) return;
+  setStatus(`${file.name} 読み込み中…`);
+  const t0 = performance.now();
+  let geojson;
+  try {
+    geojson = JSON.parse(await file.text());
+  } catch (e) {
+    setStatus(`エラー: ${file.name} をJSONとして読めませんでした（${e.message}）`, true);
+    return;
+  }
+  try {
+    if (mapLoaded) {
+      showGeoJson(geojson, file.name);
+    } else {
+      pending = { geojson, label: file.name };
+      setStatus(`${file.name} を読み込みました。地図の準備ができ次第表示します。`);
+    }
+    console.log(`${file.name}: ${(performance.now() - t0).toFixed(0)} ms`);
+  } catch (e) {
+    setStatus(`エラー: ${file.name} はGeoJSONとして表示できませんでした（${e.message}）`, true);
+  }
+}
+
+map.on('load', () => {
+  mapLoaded = true;
+  if (pending) {
+    try {
+      showGeoJson(pending.geojson, pending.label);
+    } catch (e) {
+      setStatus(`エラー: ${pending.label} はGeoJSONとして表示できませんでした（${e.message}）`, true);
+    }
+    pending = null;
+  }
+});
+
+// ファイル選択
+document.getElementById('file-input').addEventListener('change', (e) => {
+  loadFile(e.target.files[0]);
+  e.target.value = '';  // 同じファイルを再選択できるようにする
+});
+
+// ドラッグ＆ドロップ（ページ全体）
+let dragDepth = 0;
+window.addEventListener('dragenter', (e) => {
+  e.preventDefault();
+  dragDepth++;
+  document.body.classList.add('dragging');
+});
+window.addEventListener('dragover', (e) => {
+  e.preventDefault();
+  if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+});
+window.addEventListener('dragleave', (e) => {
+  e.preventDefault();
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) document.body.classList.remove('dragging');
+});
+window.addEventListener('drop', (e) => {
+  e.preventDefault();
+  dragDepth = 0;
+  document.body.classList.remove('dragging');
+  const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+  if (!file) {
+    setStatus('エラー: ドロップされたファイルが見つかりませんでした。', true);
+    return;
+  }
+  loadFile(file);
+});
+</script>
+</body>
+</html>
