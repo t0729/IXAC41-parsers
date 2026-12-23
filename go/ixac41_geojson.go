@@ -10,6 +10,9 @@
 // CLI: ixac41_go_geojson <file> / ixac41_go_geojson --bench <file> [runs]
 // （--bench はGeoJSON変換を warmup 3回+runs回測定）
 //
+// 電文の長さが第0節の全長と違う場合、読み取りが電文の末尾を越える場合、
+// メッシュ番号が範囲外の場合は {"status": "error"} を返す。
+//
 // 同じフォルダの ixac41.go（純粋版）と package main が重なるため、
 // このファイルには //go:build ignore を付け、ファイル名を指定して
 // ビルドする: go build -o ixac41_go_geojson ixac41_geojson.go
@@ -38,6 +41,8 @@ import (
 	"strconv"
 	"time"
 )
+
+const errorJSON = `{"status": "error"}`
 
 var intensityStr [127]string
 
@@ -105,6 +110,12 @@ type bitReader struct {
 	idx     int
 	acc     uint64
 	accbits int
+	end     int // 末尾の "7777" の直前のビット位置
+}
+
+// 残りが bits ビット以上あるか。read / skip の前に必ず確認する
+func (r *bitReader) has(bits int) bool {
+	return r.idx*8-r.accbits+bits <= r.end
 }
 
 func (r *bitReader) read(bits int) uint32 {
@@ -186,35 +197,70 @@ func writePoly(dst []byte, latU, lonU int) int {
 func parseGeoJSON(data []byte) string {
 	n := len(data)
 	if n < 8 || string(data[:4]) != "BUFR" || string(data[n-4:]) != "7777" {
-		return `{"status": "error"}`
+		return errorJSON
+	}
+	if n < 32 {
+		return errorJSON
+	}
+	// 第0節の全長と合わなければ、欠落や重複がある
+	if int(data[4])<<16|int(data[5])<<8|int(data[6]) != n {
+		return errorJSON
 	}
 	section1Octet := int(data[8])<<16 | int(data[9])<<8 | int(data[10])
 	s3 := 8 + section1Octet
+	if s3+11 > n {
+		return errorJSON
+	}
 	section3Octet := int(data[s3])<<16 | int(data[s3+1])<<8 | int(data[s3+2])
+	s4 := s3 + section3Octet
+	if s4+8 > n {
+		return errorJSON
+	}
 	var widths [4]int
 	nWidths := 0
 	hasAux := false
-	for i := s3 + 7; i < s3+section3Octet-1; i += 2 {
+	for i := s3 + 7; i+1 < s4; i += 2 {
 		v := int(data[i])<<8 | int(data[i+1])
 		f, x, y := v>>14, (v>>8)&0x3f, v&0xff
 		if f == 1 && y == 0 {
-			nv := int(data[i+2])<<8 | int(data[i+3])
-			if nv&0xff == 2 {
-				widths[nWidths] = 16
-			} else {
-				widths[nWidths] = 8
+			// 次の記述子が反復回数: (0,31,1)=8bit, (0,31,2)=16bit, (0,31,3)=8bit
+			nv := 0
+			if i+3 < s4 {
+				nv = int(data[i+2])<<8 | int(data[i+3])
 			}
-			nWidths++
+			if nv < 0x1f01 || nv > 0x1f03 {
+				return errorJSON // 幅が分からない
+			}
+			if nWidths < 4 {
+				widths[nWidths] = 8
+				if nv == 0x1f02 {
+					widths[nWidths] = 16
+				}
+				nWidths++
+			}
 		} else if f == 0 && x == 8 && y == 194 {
 			hasAux = true
 		}
 	}
-	r := &bitReader{data: data, idx: s3 + section3Octet + 4}
-	r.skip(int(r.read(widths[0])) * 27)
+	if nWidths < 4 {
+		return errorJSON
+	}
+	r := &bitReader{data: data, idx: s4 + 4, end: (n - 4) * 8}
+	if !r.has(widths[0]) {
+		return errorJSON
+	}
+	tableBits := int(r.read(widths[0])) * 27
+	if !r.has(tableBits) {
+		return errorJSON
+	}
+	r.skip(tableBits)
 	// 訓練フラグ〜マグニチュードはGeoJSONに出さないので読み飛ばす
 	skipBits := 7 + 12 + 4 + 6 + 5 + 6 + 10 + 15 + 16 + 14 + 7
 	if hasAux {
 		skipBits += 7 + 10 + 16 + 13
+	}
+	if !r.has(skipBits + widths[1]) {
+		return errorJSON
 	}
 	r.skip(skipBits)
 
@@ -225,15 +271,28 @@ func parseGeoJSON(data []byte) string {
 	var counts, sizes [127]int
 	nMesh2 := r.read(widths[1])
 	for a := uint32(0); a < nMesh2; a++ {
+		if !r.has(22 + widths[2]) {
+			return errorJSON
+		}
 		p1Lat, p1Lon := int(r.read(7)), int(r.read(7))
 		p2Lat, p2Lon := int(r.read(4)), int(r.read(4))
+		if p1Lat > 99 || p1Lon > 99 || p2Lat > 9 || p2Lon > 9 {
+			return errorJSON
+		}
 		latBase := p1Lat*320 + p2Lat*40
 		lonBase := p1Lon*320 + p2Lon*40
 		nMesh3 := r.read(widths[2])
 		for b := uint32(0); b < nMesh3; b++ {
-			lat3 := latBase + int(r.read(4))*4
-			lon3 := lonBase + int(r.read(4))*4
+			if !r.has(8 + widths[3]) {
+				return errorJSON
+			}
+			p3Lat, p3Lon := int(r.read(4)), int(r.read(4))
 			nQuarter := r.read(widths[3])
+			if p3Lat > 9 || p3Lon > 9 || !r.has(int(nQuarter)*13) {
+				return errorJSON
+			}
+			lat3 := latBase + p3Lat*4
+			lon3 := lonBase + p3Lon*4
 			// 最内ループはアキュムレータをローカルに移して直接触る
 			idx, acc, accbits := r.idx, r.acc, r.accbits
 			for c := uint32(0); c < nQuarter; c++ {

@@ -31,7 +31,10 @@
 // - グループ化は震度の生値を添字にした配列127本
 //   （Map＋ソート不要で震度の高い順に並ぶ。欠測127は除外）
 //
-// エラー時は {"status": "error"}。
+// エラー時は {"status": "error"}。電文の長さが第0節の全長と違う場合、
+// 読み取りが電文の末尾を越える場合、メッシュ番号が範囲外の場合もエラーにする。
+
+const ERROR = '{"status": "error"}';
 
 // 震度の生値 -> JSON表記（0.1単位、127=欠測は使わない）
 const INTENSITY = [];
@@ -85,30 +88,44 @@ export function parseGeoJson(data) {
       data[3] !== 0x52 ||
       data[len - 4] !== 0x37 || data[len - 3] !== 0x37 ||
       data[len - 2] !== 0x37 || data[len - 1] !== 0x37) {
-    return '{"status": "error"}';
+    return ERROR;
   }
+  // 第0節の全長と合わなければ、欠落や重複がある
+  if (((data[4] << 16) | (data[5] << 8) | data[6]) !== len) return ERROR;
 
   const section1Octet = (data[8] << 16) | (data[9] << 8) | data[10];
   const s3 = 8 + section1Octet;
   const section3Octet = (data[s3] << 16) | (data[s3 + 1] << 8) | data[s3 + 2];
+  const s4 = s3 + section3Octet;
+  if (s4 + 8 > len) return ERROR;
   const widths = [];
   let hasAux = false;
-  for (let i = s3 + 7; i < s3 + section3Octet - 1; i += 2) {
+  for (let i = s3 + 7; i < s4 - 1; i += 2) {
     const v = (data[i] << 8) | data[i + 1];
     const f = v >> 14, x = (v >> 8) & 0x3f, y = v & 0xff;
     if (f === 1 && y === 0) {
-      const nv = (data[i + 2] << 8) | data[i + 3];
-      widths.push((nv & 0xff) === 2 ? 16 : 8);
+      // 次の記述子が反復回数: (0,31,1)=8bit, (0,31,2)=16bit, (0,31,3)=8bit
+      const nv = i + 3 < s4 ? (data[i + 2] << 8) | data[i + 3] : 0;
+      if (nv < 0x1f01 || nv > 0x1f03) return ERROR; // 幅が分からない
+      widths.push(nv === 0x1f02 ? 16 : 8);
     } else if (f === 0 && x === 8 && y === 194) {
       hasAux = true;
     }
   }
+  if (widths.length < 4) return ERROR;
   const wTable = widths[0], wMesh2 = widths[1],
     wMesh3 = widths[2], wQuarter = widths[3];
 
-  let idx = s3 + section3Octet + 4;
+  const end = (len - 4) * 8; // 末尾の "7777" の直前のビット位置
+  let idx = s4 + 4;
   let acc = 0;
   let accbits = 0;
+
+  // 残りが bits ビット以上あるか。範囲外は undefined（=0）として
+  // 読めてしまうので、read / skip の前に必ず確認する
+  function has(bits) {
+    return idx * 8 - accbits + bits <= end;
+  }
 
   function read(bits) {
     while (accbits < bits) {
@@ -138,12 +155,17 @@ export function parseGeoJson(data) {
     }
   }
 
-  skip(read(wTable) * 27);
+  if (!has(wTable)) return ERROR;
+  const tableBits = read(wTable) * 27;
+  if (!has(tableBits)) return ERROR;
+  skip(tableBits);
   // 訓練フラグ〜マグニチュードはGeoJSONに出さないので読み飛ばす
   // 7+12+4+6+5+6（訓練・発生時刻）+10（震央コード）
   // +[7+10+16+13（津波時補助表現）]+15+16+14+7（緯度・経度・深さ・M）
-  skip(7 + 12 + 4 + 6 + 5 + 6 + 10 +
-    (hasAux ? 7 + 10 + 16 + 13 : 0) + 15 + 16 + 14 + 7);
+  const fixedBits = 7 + 12 + 4 + 6 + 5 + 6 + 10 +
+    (hasAux ? 7 + 10 + 16 + 13 : 0) + 15 + 16 + 14 + 7;
+  if (!has(fixedBits + wMesh2)) return ERROR;
+  skip(fixedBits);
 
   const groups = new Array(127); // 欠測127は除外
   const pend = new Array(127);
@@ -155,15 +177,20 @@ export function parseGeoJson(data) {
 
   const nMesh2 = read(wMesh2);
   for (let a = 0; a < nMesh2; a++) {
+    if (!has(22 + wMesh3)) return ERROR;
     const p1Lat = read(7), p1Lon = read(7);
     const p2Lat = read(4), p2Lon = read(4);
+    if (p1Lat > 99 || p1Lon > 99 || p2Lat > 9 || p2Lon > 9) return ERROR;
     const latBase = p1Lat * 320 + p2Lat * 40;
     const lonBase = p1Lon * 320 + p2Lon * 40;
     const nMesh3 = read(wMesh3);
     for (let b = 0; b < nMesh3; b++) {
-      const lat3 = latBase + read(4) * 4;
-      const lon3 = lonBase + read(4) * 4;
+      if (!has(8 + wQuarter)) return ERROR;
+      const p3Lat = read(4), p3Lon = read(4);
       const nQuarter = read(wQuarter);
+      if (p3Lat > 9 || p3Lon > 9 || !has(nQuarter * 13)) return ERROR;
+      const lat3 = latBase + p3Lat * 4;
+      const lon3 = lonBase + p3Lon * 4;
       for (let c = 0; c < nQuarter; c++) {
         while (accbits < 13) {
           acc = (acc << 8) | data[idx++];

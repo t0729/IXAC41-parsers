@@ -7,6 +7,8 @@
 // 出力は Python 版（ixac41_geojson.py）と文字列まで完全一致する。
 // CLI: ixac41_rs_geojson <file> / ixac41_rs_geojson --bench <file> [runs]
 // （--bench はGeoJSON変換を warmup 3回+runs回測定）
+// 電文の長さが第0節の全長と違う場合、読み取りが電文の末尾を越える場合、
+// メッシュ番号が範囲外の場合は {"status": "error"} を返す。
 // ビルド: rustc -O -C target-cpu=native ixac41_geojson.rs -o ixac41_rs_geojson
 //
 // 最適化ポイント:
@@ -25,6 +27,8 @@
 //   各Featureの先頭ポリゴンのカンマを後で '[' に書き換える
 // - グループ化は震度の生値を添字にした配列127本（欠測127は除外）
 
+const ERROR: &str = "{\"status\": \"error\"}";
+
 fn intensity_str(i: usize) -> String {
     format!("{}.{}", i / 10, i % 10)
 }
@@ -34,9 +38,15 @@ struct BitReader<'a> {
     idx: usize,
     acc: u64,
     accbits: u32,
+    end: usize, // 末尾の "7777" の直前のビット位置
 }
 
 impl BitReader<'_> {
+    /// 残りが bits ビット以上あるか。read / skip の前に必ず確認する
+    #[inline]
+    fn has(&self, bits: u32) -> bool {
+        self.idx * 8 - self.accbits as usize + bits as usize <= self.end
+    }
     #[inline]
     fn read(&mut self, bits: u32) -> u32 {
         while self.accbits < bits {
@@ -214,41 +224,78 @@ fn write_poly(dst: &mut [u8], lat_u: usize, lon_u: usize) -> usize {
 pub fn parse_geojson(data: &[u8]) -> String {
     let n = data.len();
     if n < 8 || &data[..4] != b"BUFR" || &data[n - 4..] != b"7777" {
-        return "{\"status\": \"error\"}".to_string();
+        return ERROR.to_string();
+    }
+    if n < 32 {
+        return ERROR.to_string();
+    }
+    // 第0節の全長と合わなければ、欠落や重複がある
+    if ((data[4] as usize) << 16) | ((data[5] as usize) << 8) | data[6] as usize != n {
+        return ERROR.to_string();
     }
     let section1_octet =
         ((data[8] as usize) << 16) | ((data[9] as usize) << 8) | data[10] as usize;
     let s3 = 8 + section1_octet;
+    if s3 + 11 > n {
+        return ERROR.to_string();
+    }
     let section3_octet = ((data[s3] as usize) << 16)
         | ((data[s3 + 1] as usize) << 8)
         | data[s3 + 2] as usize;
+    let s4 = s3 + section3_octet;
+    if s4 + 8 > n {
+        return ERROR.to_string();
+    }
     let mut widths = [0u32; 4];
     let mut n_widths = 0;
     let mut has_aux = false;
     let mut i = s3 + 7;
-    while i < s3 + section3_octet - 1 {
+    while i + 1 < s4 {
         let v = ((data[i] as u32) << 8) | data[i + 1] as u32;
         let (f, x, y) = (v >> 14, (v >> 8) & 0x3f, v & 0xff);
         if f == 1 && y == 0 {
-            let nv = ((data[i + 2] as u32) << 8) | data[i + 3] as u32;
-            widths[n_widths] = if nv & 0xff == 2 { 16 } else { 8 };
-            n_widths += 1;
+            // 次の記述子が反復回数: (0,31,1)=8bit, (0,31,2)=16bit, (0,31,3)=8bit
+            let nv = if i + 3 < s4 {
+                ((data[i + 2] as u32) << 8) | data[i + 3] as u32
+            } else {
+                0
+            };
+            if !(0x1f01..=0x1f03).contains(&nv) {
+                return ERROR.to_string(); // 幅が分からない
+            }
+            if n_widths < 4 {
+                widths[n_widths] = if nv == 0x1f02 { 16 } else { 8 };
+                n_widths += 1;
+            }
         } else if f == 0 && x == 8 && y == 194 {
             has_aux = true;
         }
         i += 2;
     }
+    if n_widths < 4 {
+        return ERROR.to_string();
+    }
     let mut r = BitReader {
         data,
-        idx: s3 + section3_octet + 4,
+        idx: s4 + 4,
         acc: 0,
         accbits: 0,
+        end: (n - 4) * 8,
     };
+    if !r.has(widths[0]) {
+        return ERROR.to_string();
+    }
     let table_bits = r.read(widths[0]) * 27;
+    if !r.has(table_bits) {
+        return ERROR.to_string();
+    }
     r.skip(table_bits);
     // 訓練フラグ〜マグニチュードはGeoJSONに出さないので読み飛ばす
     let skip_bits = 7 + 12 + 4 + 6 + 5 + 6 + 10 + 15 + 16 + 14 + 7
         + if has_aux { 7 + 10 + 16 + 13 } else { 0 };
+    if !r.has(skip_bits + widths[1]) {
+        return ERROR.to_string();
+    }
     r.skip(skip_bits);
 
     // 1パス目: メッシュを詰めた整数で保持し、震度ごとの
@@ -259,15 +306,28 @@ pub fn parse_geojson(data: &[u8]) -> String {
     let mut sizes = [0usize; 127];
     let n_mesh2 = r.read(widths[1]);
     for _ in 0..n_mesh2 {
+        if !r.has(22 + widths[2]) {
+            return ERROR.to_string();
+        }
         let (p1_lat, p1_lon) = (r.read(7) as i32, r.read(7) as i32);
         let (p2_lat, p2_lon) = (r.read(4) as i32, r.read(4) as i32);
+        if p1_lat > 99 || p1_lon > 99 || p2_lat > 9 || p2_lon > 9 {
+            return ERROR.to_string();
+        }
         let lat_base = p1_lat * 320 + p2_lat * 40;
         let lon_base = p1_lon * 320 + p2_lon * 40;
         let n_mesh3 = r.read(widths[2]);
         for _ in 0..n_mesh3 {
-            let lat3 = lat_base + r.read(4) as i32 * 4;
-            let lon3 = lon_base + r.read(4) as i32 * 4;
+            if !r.has(8 + widths[3]) {
+                return ERROR.to_string();
+            }
+            let (p3_lat, p3_lon) = (r.read(4) as i32, r.read(4) as i32);
             let n_quarter = r.read(widths[3]);
+            if p3_lat > 9 || p3_lon > 9 || !r.has(n_quarter * 13) {
+                return ERROR.to_string();
+            }
+            let lat3 = lat_base + p3_lat * 4;
+            let lon3 = lon_base + p3_lon * 4;
             // 最内ループはアキュムレータをローカルに移して直接触る
             let (mut idx, mut acc, mut accbits) = (r.idx, r.acc, r.accbits);
             for _ in 0..n_quarter {
