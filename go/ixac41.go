@@ -9,28 +9,44 @@
 //
 // 最適化ポイント:
 //   - 固定構造で直接読む、intensityTable は読み飛ばす
-//   - ビット読みは64bitアキュムレータ、4分の1メッシュは13ビット一括
-//   - メッシュコードは文字列を作らず10バイト固定長で
-//     グループ別 strings.Builder に直接書き込む
-//   - グループ化は震度の生値を添字にした配列128本
+//   - ビット読みはビット位置から3バイト読んでシフトするだけ（補充ループなし）
+//   - 2パス構成。1パス目で13ビット値を取り出しつつ震度別の件数を数え、
+//     2パス目で震度ごとに確定した書き込み位置へ直接書く
+//     （グループ別バッファの確保と、そこから出力へのコピーをなくす）
+//   - 1メッシュは「コード10桁 + '", "'」の14バイト固定長。
+//     8+4+2バイトの3回のストアで書く
 //
 // 時刻はBUFR内UTC→+9時間してJST。M127は "8+"、0は null。
+// 読み取りが電文の末尾を越える場合、メッシュ番号や月が範囲外の場合は
+// {"status": "error"} を返す。
 package main
 
 import (
+	"encoding/binary"
 	"fmt"
 	"os"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unsafe"
 )
 
-var intensityStr [127]string
+const errorJSON = `{"status": "error"}`
+
+// 震度の生値 -> JSON表記（0.1単位、127=欠測）
+var intensityStr [128]string
+
+// 末尾2桁（half, quarter）+ `",` をリトルエンディアンで詰めたもの
+var suffix [64]uint32
 
 func init() {
 	for i := 0; i < 127; i++ {
 		intensityStr[i] = strconv.Itoa(i/10) + "." + strconv.Itoa(i%10)
+	}
+	intensityStr[127] = "null"
+	for i := range suffix {
+		suffix[i] = uint32('0'+i>>3) | uint32('0'+i&7)<<8 | '"'<<16 | ','<<24
 	}
 }
 
@@ -75,54 +91,142 @@ func appendJst(b *strings.Builder, y, mo, d, h, mi int) {
 }
 
 type bitReader struct {
-	data    []byte
-	idx     int
-	acc     uint64
-	accbits int
+	data []byte
+	pos  int // ビット位置
+	end  int // 末尾の "7777" の直前のビット位置
 }
 
+// 残りが bits ビット以上あるか。read の前に必ず確認する
+func (r *bitReader) has(bits int) bool { return r.pos+bits <= r.end }
+
+// bits（最大16）ビット読む。末尾に "7777" があるので3バイト読んでも範囲内
 func (r *bitReader) read(bits int) uint32 {
-	for r.accbits < bits {
-		r.acc = (r.acc << 8) | uint64(r.data[r.idx])
-		r.idx++
-		r.accbits += 8
-	}
-	r.accbits -= bits
-	v := uint32(r.acc>>uint(r.accbits)) & ((1 << uint(bits)) - 1)
-	if r.accbits > 0 {
-		r.acc &= (1 << uint(r.accbits)) - 1
-	} else {
-		r.acc = 0
-	}
+	b := r.data[r.pos>>3:]
+	_ = b[2]
+	w := uint32(b[0])<<16 | uint32(b[1])<<8 | uint32(b[2])
+	v := w >> uint(24-r.pos&7-bits) & (1<<uint(bits) - 1)
+	r.pos += bits
 	return v
 }
 
-func (r *bitReader) skip(bits int) {
-	if bits <= r.accbits {
-		r.accbits -= bits
-		if r.accbits > 0 {
-			r.acc &= (1 << uint(r.accbits)) - 1
-		} else {
-			r.acc = 0
+// 3次メッシュ1つ分
+type block struct {
+	head uint64 // コード先頭8桁（リトルエンディアン）
+	n    int    // 4分の1メッシュの件数
+}
+
+// 1パス目: 全メッシュを展開し、counts に震度の生値ごとの件数を入れる。
+// 電文が壊れていれば ok=false
+func decode(r *bitReader, widths *[4]int, counts *[128]int) (values []uint16, blocks []block, ok bool) {
+	if !r.has(widths[1]) {
+		return nil, nil, false
+	}
+	est := (r.end - r.pos) / 13
+	values = make([]uint16, est+1)
+	blocks = make([]block, 0, est/12+16)
+	n := 0
+	for nMesh2 := r.read(widths[1]); nMesh2 > 0; nMesh2-- {
+		if !r.has(22 + widths[2]) {
+			return nil, nil, false
 		}
-		return
+		lat1, lon1 := r.read(7), r.read(7)
+		lat2, lon2 := r.read(4), r.read(4)
+		if lat1 > 99 || lon1 > 99 || lat2 > 9 || lon2 > 9 {
+			return nil, nil, false
+		}
+		head := [8]byte{byte('0' + lat1/10), byte('0' + lat1%10),
+			byte('0' + lon1/10), byte('0' + lon1%10),
+			byte('0' + lat2), byte('0' + lon2)}
+		for nMesh3 := r.read(widths[2]); nMesh3 > 0; nMesh3-- {
+			if !r.has(8 + widths[3]) {
+				return nil, nil, false
+			}
+			lat3, lon3 := r.read(4), r.read(4)
+			nQuarter := int(r.read(widths[3]))
+			if lat3 > 9 || lon3 > 9 || !r.has(nQuarter*13) {
+				return nil, nil, false
+			}
+			head[6], head[7] = byte('0'+lat3), byte('0'+lon3)
+			blocks = append(blocks, block{binary.LittleEndian.Uint64(head[:]), nQuarter})
+			dst := values[n : n+nQuarter]
+			n += nQuarter
+			// 最内ループは状態をローカル変数に置く
+			data, pos := r.data, r.pos
+			for i := range dst {
+				b := data[pos>>3:]
+				_ = b[2]
+				w := uint32(b[0])<<16 | uint32(b[1])<<8 | uint32(b[2])
+				v := w >> uint(11-pos&7) & 8191
+				pos += 13
+				dst[i] = uint16(v)
+				counts[v&127]++
+			}
+			r.pos = pos
+		}
 	}
-	bits -= r.accbits
-	r.acc = 0
-	r.accbits = 0
-	r.idx += bits >> 3
-	bits &= 7
-	if bits > 0 {
-		r.acc = uint64(r.data[r.idx] & byte((1<<uint(8-bits))-1))
-		r.idx++
-		r.accbits = 8 - bits
+	return values[:n], blocks, true
+}
+
+// 2パス目: header の後ろに meshes の中身と閉じ括弧を書いて完成させる
+func writeJSON(header string, values []uint16, blocks []block, counts *[128]int) string {
+	// グループの定型部分は1つ64バイト未満
+	out := make([]byte, len(header)+128*64+len(values)*14)
+	p := copy(out, header)
+
+	// グループの先頭部分を書き、コードの書き込み位置を確定する
+	// （震度の高い順、欠測は最後）
+	var pos [128]int
+	for i := 0; i < 128; i++ {
+		raw := 126 - i
+		if i == 127 {
+			raw = 127
+		}
+		if counts[raw] == 0 {
+			continue
+		}
+		p += copy(out[p:], `{"intensity": `)
+		p += copy(out[p:], intensityStr[raw])
+		p += copy(out[p:], `, "codes": ["`)
+		pos[raw] = p
+		// 最後の `", "`（4バイト）は `"]}, `（5バイト）になる
+		p += counts[raw]*14 + 1
 	}
+
+	for _, b := range blocks {
+		for _, v := range values[:b.n] {
+			at := pos[v&127]
+			pos[v&127] = at + 14
+			dst := out[at : at+14]
+			binary.LittleEndian.PutUint64(dst, b.head)
+			binary.LittleEndian.PutUint32(dst[8:], suffix[v>>7&63])
+			binary.LittleEndian.PutUint16(dst[12:], ' '|'"'<<8)
+		}
+		values = values[b.n:]
+	}
+
+	// 各グループの末尾を閉じる（pos はグループの終端まで進んでいる）
+	total := 0
+	for raw, n := range counts {
+		if n > 0 {
+			copy(out[pos[raw]-4:], `"]}, `)
+			total += n
+		}
+	}
+	if total > 0 {
+		p -= 2 // 最後のグループの `, ` を上書きする
+	}
+	p += copy(out[p:], "]}")
+	// out はこのあと変更しないので、コピーせずに文字列にする
+	return unsafe.String(&out[0], p)
 }
 
 func parseData(data []byte) string {
 	n := len(data)
 	if n < 8 || string(data[:4]) != "BUFR" || string(data[n-4:]) != "7777" {
-		return `{"status": "error"}`
+		return errorJSON
+	}
+	if n < 32 {
+		return errorJSON
 	}
 	section1Octet := int(data[8])<<16 | int(data[9])<<8 | int(data[10])
 	center := "不明"
@@ -130,14 +234,21 @@ func parseData(data []byte) string {
 		center = "気象庁"
 	}
 	s3 := 8 + section1Octet
+	if s3+11 > n {
+		return errorJSON
+	}
 	section3Octet := int(data[s3])<<16 | int(data[s3+1])<<8 | int(data[s3+2])
+	s4 := s3 + section3Octet
+	if s4+8 > n {
+		return errorJSON
+	}
 	var widths [4]int
 	nWidths := 0
 	hasAux := false
-	for i := s3 + 7; i < s3+section3Octet-1; i += 2 {
+	for i := s3 + 7; i+1 < s4; i += 2 {
 		v := int(data[i])<<8 | int(data[i+1])
 		f, x, y := v>>14, (v>>8)&0x3f, v&0xff
-		if f == 1 && y == 0 {
+		if f == 1 && y == 0 && nWidths < 4 {
 			nv := int(data[i+2])<<8 | int(data[i+3])
 			if nv&0xff == 2 {
 				widths[nWidths] = 16
@@ -149,8 +260,24 @@ func parseData(data []byte) string {
 			hasAux = true
 		}
 	}
-	r := &bitReader{data: data, idx: s3 + section3Octet + 4}
-	r.skip(int(r.read(widths[0])) * 27)
+	if nWidths < 4 {
+		return errorJSON
+	}
+	r := &bitReader{data: data, pos: (s4 + 4) * 8, end: (n - 4) * 8}
+	// 階級震度テーブル（1件27ビット）は出力しないので読み飛ばす
+	if !r.has(widths[0]) {
+		return errorJSON
+	}
+	nTable := int(r.read(widths[0]))
+	r.pos += nTable * 27
+	// 訓練フラグ〜マグニチュードは固定長（102ビット、津波時は+46ビット）
+	fixed := 102
+	if hasAux {
+		fixed = 148
+	}
+	if !r.has(fixed) {
+		return errorJSON
+	}
 
 	isTraining := r.read(7) == 1
 	oy, omo, od := int(r.read(12)), int(r.read(4)), int(r.read(6))
@@ -164,47 +291,18 @@ func parseData(data []byte) string {
 	lat, lon := r.read(15), r.read(16)
 	depth, mag := r.read(14), r.read(7)
 
-	var groups [128]strings.Builder
-	est := ((n-4-r.idx)*8 + r.accbits) / 13
-	for i := range groups {
-		groups[i].Grow(est * 14 / 16)
+	// 月は時刻の繰り上げで表引きに使うので先に確認する
+	if data[21] < 1 || data[21] > 12 || omo < 1 || omo > 12 {
+		return errorJSON
 	}
-	var codeBuf [10]byte
-	nMesh2 := r.read(widths[1])
-	for a := uint32(0); a < nMesh2; a++ {
-		p1Lat, p1Lon := r.read(7), r.read(7)
-		codeBuf[0] = byte('0' + p1Lat/10)
-		codeBuf[1] = byte('0' + p1Lat%10)
-		codeBuf[2] = byte('0' + p1Lon/10)
-		codeBuf[3] = byte('0' + p1Lon%10)
-		codeBuf[4] = byte('0' + r.read(4))
-		codeBuf[5] = byte('0' + r.read(4))
-		nMesh3 := r.read(widths[2])
-		for b := uint32(0); b < nMesh3; b++ {
-			codeBuf[6] = byte('0' + r.read(4))
-			codeBuf[7] = byte('0' + r.read(4))
-			nQuarter := r.read(widths[3])
-			for c := uint32(0); c < nQuarter; c++ {
-				v := r.read(13)
-				codeBuf[8] = byte('0' + (v >> 10))
-				codeBuf[9] = byte('0' + ((v >> 7) & 7))
-				g := &groups[v&127]
-				if g.Len() > 0 {
-					g.WriteString(", ")
-				}
-				g.WriteByte('"')
-				g.Write(codeBuf[:])
-				g.WriteByte('"')
-			}
-		}
+	var counts [128]int
+	values, blocks, ok := decode(r, &widths, &counts)
+	if !ok {
+		return errorJSON
 	}
 
 	var out strings.Builder
-	total := 512
-	for i := range groups {
-		total += groups[i].Len() + 40
-	}
-	out.Grow(total)
+	out.Grow(512)
 	out.WriteString(`{"issue": {"creationCenter": "`)
 	out.WriteString(center)
 	out.WriteString(`", "dateTime": "`)
@@ -274,31 +372,7 @@ func parseData(data []byte) string {
 		out.WriteString(intensityStr[mag])
 	}
 	out.WriteString(`}, "meshes": [`)
-	first := true
-	for raw := 126; raw >= 0; raw-- {
-		if groups[raw].Len() == 0 {
-			continue
-		}
-		if !first {
-			out.WriteString(", ")
-		}
-		first = false
-		out.WriteString(`{"intensity": `)
-		out.WriteString(intensityStr[raw])
-		out.WriteString(`, "codes": [`)
-		out.WriteString(groups[raw].String())
-		out.WriteString("]}")
-	}
-	if groups[127].Len() > 0 {
-		if !first {
-			out.WriteString(", ")
-		}
-		out.WriteString(`{"intensity": null, "codes": [`)
-		out.WriteString(groups[127].String())
-		out.WriteString("]}")
-	}
-	out.WriteString("]}")
-	return out.String()
+	return writeJSON(out.String(), values, blocks, &counts)
 }
 
 func benchOne(label string, runs int, fn func() string) {

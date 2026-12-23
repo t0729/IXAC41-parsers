@@ -1,36 +1,54 @@
 // IXAC41（推計震度分布図BUFR）専用パーサー Node.js / Bun 共通最適化版。
 //
 // parseData(data: Uint8Array) -> string  JSON文字列を返す。
-// BUFRバイト列を直接読み、中間表現を経由しない。
-// GeoJSON変換は含まない（GeoJSON版は ixac41_geojson.mjs）。
-// 出力は Python 版（ixac41.py）と文字列まで完全一致する
-// （json.dumps の既定セパレータ ", " / ": " 形式を手動組み立てで再現。
-//   JSON.stringify は区切り文字が違うため使わない）。
+// BUFRバイト列を直接読む。GeoJSON変換は含まない（GeoJSON版は ixac41_geojson.mjs）。
+// 出力は Python 版（ixac41.py）と同じ形式（json.dumps の既定セパレータ ", " / ": "）。
 //
 // 最適化ポイント:
-// - 記述子列の再帰解釈をやめ、IXAC41固定構造で直接読む
-//   （反復回数のビット幅と津波時補助表現の有無だけ第3節から取る）
-// - intensityTable は出力しないのでビットを読み飛ばす
-// - ビット読みは32bitアキュムレータ（V8/JSCのSMI範囲に収まる）。
-//   4分の1メッシュは13ビットをまとめて読み、最内ループは
-//   関数呼び出しなしでアキュムレータを直接触る
-// - メッシュコードは接頭辞（8桁）＋事前生成した末尾2桁64種の連結。
-//   同一3次メッシュ内では64種を配列キャッシュして使い回す
-// - meshes のグループ化は震度の生値を添字にした配列128本
-//   （Map＋ソート不要で震度の高い順・欠測最後に並ぶ）
-// - JSONは文字列配列に溜めて最後に join（codes は '", "' で一括 join）
+// - メッシュコードのJS文字列を1つも作らない。出力JSONをUTF-8バイト列として
+//   直接組み立て、最後に1回だけ文字列化する（push / join / GC が消える）
+// - 2パス構成。1パス目で13ビット値を取り出しつつ震度別の件数を数え、
+//   2パス目で震度ごとに確定した書き込み位置へ直接書く
+// - 1メッシュは「コード10桁 + '", "'」の14バイト固定長。
+//   DataView の 32bit×3 + 16bit×1 の4回のストアで書く
+// - ビット読みは状態を持たない「ビット位置から3バイト読んでシフト」方式。
+//   アキュムレータの補充ループと、クロージャに捕捉された変数がなくなる
+// - 作業バッファはモジュール内で使い回す（足りないときだけ拡張）。
+//   処理した最大の電文に合わせたサイズ（入力560KB・出力4.4MBなら約8.5MB）が残る
 //
 // 時刻はBUFR内UTCなので+9時間してJSTで出す（気象庁仕様No.40102）。
 // マグニチュード127は "8+"、0は null。エラー時は {"status": "error"}。
+// 読み取りが電文の末尾を越える場合と、メッシュ番号が範囲外の場合もエラーにする。
 
-const SUFFIX = [];
-for (let h = 0; h < 8; h++)
-  for (let q = 0; q < 8; q++) SUFFIX.push("" + h + q);
-// 震度の生値 -> JSON表記（0.1単位、127=欠測は使わない）
-const INTENSITY = [];
-for (let i = 0; i < 127; i++) INTENSITY.push((i / 10 | 0) + "." + (i % 10));
+const ERROR = '{"status": "error"}';
+
 const PAD2 = [];
 for (let i = 0; i < 100; i++) PAD2.push(i < 10 ? "0" + i : "" + i);
+// 震度の生値 -> JSON表記（0.1単位、127=欠測）
+const INTENSITY = [];
+for (let i = 0; i < 127; i++) INTENSITY.push((i / 10 | 0) + "." + (i % 10));
+INTENSITY.push("null");
+// グループの出力順: 震度の高い順、欠測は最後
+const ORDER = [];
+for (let raw = 126; raw >= 0; raw--) ORDER.push(raw);
+ORDER.push(127);
+
+// 以下のテーブルはリトルエンディアンの32bitストア用
+// 2桁の数字（下位16bitが "00"〜"99"）
+const DIGITS2 = new Int32Array(100);
+for (let i = 0; i < 100; i++)
+  DIGITS2[i] = (48 + (i / 10 | 0)) | ((48 + i % 10) << 8);
+// 末尾2桁（half, quarter）+ '",'
+const SUFFIX = new Int32Array(64);
+for (let i = 0; i < 64; i++)
+  SUFFIX[i] = (48 + (i >> 3)) | ((48 + (i & 7)) << 8) | (0x22 << 16) | (0x2c << 24);
+
+const counts = new Int32Array(128);
+const pos = new Int32Array(128);
+let values = new Uint16Array(0);  // 4分の1メッシュごとの13ビット値
+let blocks = new Int32Array(0);   // 3次メッシュごとに [先頭4桁, 次の4桁, 件数]
+let out = Buffer.alloc(0);
+let outView = new DataView(out.buffer);
 
 // 0.01単位の整数を Python json.dumps の float 表記と同じ文字列にする
 function fmtHundredths(v) {
@@ -38,7 +56,6 @@ function fmtHundredths(v) {
   if (v < 0) { sign = "-"; v = -v; }
   const ip = v / 100 | 0;
   const fp = v % 100;
-  if (fp === 0) return sign + ip + ".0";
   if (fp % 10 === 0) return sign + ip + "." + (fp / 10 | 0);
   return sign + ip + "." + PAD2[fp];
 }
@@ -51,6 +68,73 @@ function fmtJst(y, mo, d, h, mi) {
     PAD2[dt.getUTCMinutes()];
 }
 
+// ビット位置 bp から bits（最大16）ビット読む
+function read(data, bp, bits) {
+  const i = bp >> 3;
+  return (((data[i] << 16) | (data[i + 1] << 8) | data[i + 2]) >>>
+    (24 - (bp & 7) - bits)) & ((1 << bits) - 1);
+}
+
+// 1パス目: 全メッシュを values / blocks に展開し、counts に震度別件数を入れる。
+// 3次メッシュの数を返す。電文が壊れていれば -1
+function decode(data, bp, end, wMesh2, wMesh3, wQuarter) {
+  const vals = values, blk = blocks, cnt = counts;
+  let n = 0;
+  let b = 0;
+  if (bp + wMesh2 > end) return -1;
+  let nMesh2 = read(data, bp, wMesh2);
+  bp += wMesh2;
+  for (; nMesh2 > 0; nMesh2--) {
+    if (bp + 22 + wMesh3 > end) return -1;
+    const lat1 = read(data, bp, 7), lon1 = read(data, bp + 7, 7);
+    const lat2 = read(data, bp + 14, 4), lon2 = read(data, bp + 18, 4);
+    if (lat1 > 99 || lon1 > 99 || lat2 > 9 || lon2 > 9) return -1;
+    const head = DIGITS2[lat1] | (DIGITS2[lon1] << 16);
+    const mid = DIGITS2[lat2 * 10 + lon2];
+    let nMesh3 = read(data, bp + 22, wMesh3);
+    bp += 22 + wMesh3;
+    for (; nMesh3 > 0; nMesh3--) {
+      if (bp + 8 + wQuarter > end) return -1;
+      const lat3 = read(data, bp, 4), lon3 = read(data, bp + 4, 4);
+      if (lat3 > 9 || lon3 > 9) return -1;
+      const nQuarter = read(data, bp + 8, wQuarter);
+      bp += 8 + wQuarter;
+      if (bp + nQuarter * 13 > end) return -1;
+      blk[b] = head;
+      blk[b + 1] = mid | (DIGITS2[lat3 * 10 + lon3] << 16);
+      blk[b + 2] = nQuarter;
+      b += 3;
+      for (const stop = n + nQuarter; n < stop; n++) {
+        const i = bp >> 3;
+        const v = (((data[i] << 16) | (data[i + 1] << 8) | data[i + 2]) >>>
+          (11 - (bp & 7))) & 8191;
+        bp += 13;
+        vals[n] = v;
+        cnt[v & 127]++;
+      }
+    }
+  }
+  return b / 3;
+}
+
+// 2パス目: 各メッシュを震度グループの書き込み位置へ14バイトずつ書く
+function writeCodes(view, nBlocks) {
+  const vals = values, blk = blocks, at = pos;
+  let n = 0;
+  for (let b = 0, bEnd = nBlocks * 3; b < bEnd; b += 3) {
+    const w0 = blk[b], w1 = blk[b + 1];
+    for (const stop = n + blk[b + 2]; n < stop; n++) {
+      const v = vals[n];
+      const p = at[v & 127];
+      at[v & 127] = p + 14;
+      view.setInt32(p, w0, true);
+      view.setInt32(p + 4, w1, true);
+      view.setInt32(p + 8, SUFFIX[v >> 7], true);
+      view.setInt16(p + 12, 0x2220, true); // ' "'
+    }
+  }
+}
+
 export function parseData(data) {
   const len = data.length;
   if (len < 8 ||
@@ -58,7 +142,7 @@ export function parseData(data) {
       data[3] !== 0x52 ||
       data[len - 4] !== 0x37 || data[len - 3] !== 0x37 ||
       data[len - 2] !== 0x37 || data[len - 1] !== 0x37) {
-    return '{"status": "error"}';
+    return ERROR;
   }
 
   // 第1節
@@ -70,69 +154,41 @@ export function parseData(data) {
   // 第3節: 反復回数のビット幅と津波時補助表現の有無だけ取る
   const s3 = 8 + section1Octet;
   const section3Octet = (data[s3] << 16) | (data[s3 + 1] << 8) | data[s3 + 2];
+  const s4 = s3 + section3Octet;
+  if (s4 + 8 > len) return ERROR;
   const widths = [];
   let hasAux = false;
-  for (let i = s3 + 7; i < s3 + section3Octet - 1; i += 2) {
+  for (let i = s3 + 7; i < s4 - 1; i += 2) {
     const v = (data[i] << 8) | data[i + 1];
-    const f = v >> 14, x = (v >> 8) & 0x3f, y = v & 0xff;
-    if (f === 1 && y === 0) {
+    if ((v & 0xc0ff) === 0x4000) {
       // 次の記述子が反復回数: (0,31,1)=8bit, (0,31,2)=16bit, (0,31,3)=8bit
-      const nv = (data[i + 2] << 8) | data[i + 3];
-      widths.push((nv & 0xff) === 2 ? 16 : 8);
-    } else if (f === 0 && x === 8 && y === 194) {
+      widths.push(data[i + 3] === 2 ? 16 : 8);
+    } else if (v === 0x08c2) { // (0,8,194)
       hasAux = true;
     }
   }
-  const wTable = widths[0], wMesh2 = widths[1],
-    wMesh3 = widths[2], wQuarter = widths[3];
+  if (widths.length < 4) return ERROR;
 
-  // 第4節
-  const s4 = s3 + section3Octet;
-  let idx = s4 + 4;
-  let acc = 0;
-  let accbits = 0;
-
-  function read(bits) {
-    while (accbits < bits) {
-      acc = (acc << 8) | data[idx++];
-      accbits += 8;
-    }
-    accbits -= bits;
-    const value = (acc >>> accbits) & ((1 << bits) - 1);
-    acc &= (1 << accbits) - 1;
-    return value;
-  }
-
+  // 第4節。end は末尾の "7777" の直前
+  const end = (len - 4) * 8;
+  let bp = (s4 + 4) * 8;
   // 階級震度テーブル（1件27ビット）は出力しないので読み飛ばす
-  {
-    let bits = read(wTable) * 27;
-    if (bits <= accbits) {
-      accbits -= bits;
-      acc &= (1 << accbits) - 1;
-    } else {
-      bits -= accbits;
-      acc = 0;
-      accbits = 0;
-      idx += bits >> 3;
-      bits &= 7;
-      if (bits) {
-        acc = data[idx++] & ((1 << (8 - bits)) - 1);
-        accbits = 8 - bits;
-      }
-    }
-  }
+  bp += widths[0] + read(data, bp, widths[0]) * 27;
+  // 訓練フラグ〜マグニチュードは固定長（102ビット、津波時は+46ビット）
+  if (bp + (hasAux ? 148 : 102) > end) return ERROR;
 
-  const isTraining = read(7) === 1 ? "true" : "false";
-  const originTime = fmtJst(read(12), read(4), read(6), read(5), read(6));
-
-  const code = read(10);
-  const codeS = code === 1023 ? "null" : "" + code;
+  const isTraining = read(data, bp, 7) === 1 ? "true" : "false";
+  const originTime = fmtJst(read(data, bp + 7, 12), read(data, bp + 19, 4),
+    read(data, bp + 23, 6), read(data, bp + 29, 5), read(data, bp + 34, 6));
+  const code = read(data, bp + 40, 10);
+  bp += 50;
   let auxS = "";
   if (hasAux) {
-    read(7); // 現象の位置の修飾
-    const point = read(10);
-    const azimuth = read(16);
-    const distance = read(13);
+    // 先頭7ビット（現象の位置の修飾）は使わない
+    const point = read(data, bp + 7, 10);
+    const azimuth = read(data, bp + 17, 16);
+    const distance = read(data, bp + 33, 13);
+    bp += 46;
     auxS = ', "auxiliary": {"pointCode": ' +
       (point === 1023 ? "null" : point) +
       ', "azimuth": ' +
@@ -140,72 +196,61 @@ export function parseData(data) {
       ', "distance": ' +
       (distance === 8191 ? "null" : distance) + "}";
   }
-  const lat = read(15);
-  const latS = lat === 32767 ? "null" : fmtHundredths(lat - 9000);
-  const lon = read(16);
-  const lonS = lon === 65535 ? "null" : fmtHundredths(lon - 18000);
-  const depth = read(14);
-  const depthS = depth === 16383 ? "null" : "" + depth;
-  const mag = read(7);
-  const magS = mag === 0 ? "null" : mag === 127 ? '"8+"' : INTENSITY[mag];
+  const lat = read(data, bp, 15);
+  const lon = read(data, bp + 15, 16);
+  const depth = read(data, bp + 31, 14);
+  const mag = read(data, bp + 45, 7);
+  bp += 52;
 
-  const groups = new Array(128);
-  for (let i = 0; i < 128; i++) groups[i] = [];
+  // 入力長から決まる上限まで作業領域を確保する
+  // （4分の1メッシュは13ビット、3次メッシュは最短16ビット）
+  const maxValues = (len * 8 / 13 | 0) + 1;
+  if (values.length < maxValues) {
+    values = new Uint16Array(maxValues);
+    blocks = new Int32Array(((len >> 1) + 1) * 3);
+  }
+  counts.fill(0);
+  const nBlocks = decode(data, bp, end, widths[1], widths[2], widths[3]);
+  if (nBlocks < 0) return ERROR;
 
-  const nMesh2 = read(wMesh2);
-  for (let a = 0; a < nMesh2; a++) {
-    const codeHead = PAD2[read(7)] + PAD2[read(7)] + read(4) + read(4);
-    const nMesh3 = read(wMesh3);
-    for (let b = 0; b < nMesh3; b++) {
-      const code3 = codeHead + read(4) + read(4);
-      const cache = new Array(64);
-      const nQuarter = read(wQuarter);
-      for (let c = 0; c < nQuarter; c++) {
-        while (accbits < 13) {
-          acc = (acc << 8) | data[idx++];
-          accbits += 8;
-        }
-        accbits -= 13;
-        const v = (acc >>> accbits) & 8191;
-        acc &= (1 << accbits) - 1;
-        const key = v >> 7;
-        let codeStr = cache[key];
-        if (codeStr === undefined) {
-          codeStr = code3 + SUFFIX[key];
-          cache[key] = codeStr;
-        }
-        groups[v & 127].push(codeStr);
-      }
-    }
+  const header = '{"issue": {"creationCenter": "' + center +
+    '", "dateTime": "' + issueTime +
+    '", "isTraining": ' + isTraining +
+    '}, "earthquake": {"originTime": "' + originTime +
+    '", "hypocenter": {"code": ' + (code === 1023 ? "null" : code) +
+    ', "latitude": ' + (lat === 32767 ? "null" : fmtHundredths(lat - 9000)) +
+    ', "longitude": ' + (lon === 65535 ? "null" : fmtHundredths(lon - 18000)) +
+    ', "depth": ' + (depth === 16383 ? "null" : depth) + "}" +
+    auxS +
+    ', "magnitude": ' +
+    (mag === 0 ? "null" : mag === 127 ? '"8+"' : INTENSITY[mag]) +
+    '}, "meshes": [';
+
+  // ヘッダーは1KB未満、グループの定型部分は1つ64バイト未満
+  let total = 0;
+  for (let i = 0; i < 128; i++) total += counts[i];
+  const capacity = 1024 + 128 * 64 + total * 14;
+  if (out.length < capacity) {
+    out = Buffer.allocUnsafeSlow(capacity);
+    outView = new DataView(out.buffer, out.byteOffset, out.byteLength);
   }
 
-  const parts = [
-    '{"issue": {"creationCenter": "', center,
-    '", "dateTime": "', issueTime,
-    '", "isTraining": ', isTraining,
-    '}, "earthquake": {"originTime": "', originTime,
-    '", "hypocenter": {"code": ', codeS,
-    ', "latitude": ', latS,
-    ', "longitude": ', lonS,
-    ', "depth": ', depthS, "}",
-    auxS,
-    ', "magnitude": ', magS,
-    '}, "meshes": [',
-  ];
-  let first = true;
-  for (let raw = 126; raw >= 0; raw--) {
-    const codes = groups[raw];
-    if (codes.length) {
-      if (first) first = false; else parts.push(", ");
-      parts.push('{"intensity": ', INTENSITY[raw],
-        ', "codes": ["', codes.join('", "'), '"]}');
-    }
+  // グループの先頭部分を書き、コードの書き込み位置を確定する
+  let p = out.write(header, 0, "utf8");
+  for (let i = 0; i < 128; i++) {
+    const raw = ORDER[i];
+    const n = counts[raw];
+    if (n === 0) continue;
+    p += out.write('{"intensity": ' + INTENSITY[raw] + ', "codes": ["', p, "latin1");
+    pos[raw] = p;
+    p += n * 14 + 1; // 最後の '", "'（4バイト）は '"]}, '（5バイト）になる
   }
-  if (groups[127].length) {
-    if (!first) parts.push(", ");
-    parts.push('{"intensity": null, "codes": ["',
-      groups[127].join('", "'), '"]}');
+  writeCodes(outView, nBlocks);
+  // 各グループの末尾を閉じる（pos はグループの終端まで進んでいる）
+  for (let raw = 0; raw < 128; raw++) {
+    if (counts[raw] !== 0) out.write('"]}, ', pos[raw] - 4, "latin1");
   }
-  parts.push("]}");
-  return parts.join("");
+  if (total !== 0) p -= 2; // 最後のグループの ', ' を上書きする
+  p += out.write("]}", p, "latin1");
+  return out.utf8Slice(0, p);
 }
