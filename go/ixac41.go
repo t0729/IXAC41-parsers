@@ -17,8 +17,8 @@
 //     8+4+2バイトの3回のストアで書く
 //
 // 時刻はBUFR内UTC→+9時間してJST。M127は "8+"、0は null。
-// 読み取りが電文の末尾を越える場合、メッシュ番号や月が範囲外の場合は
-// {"status": "error"} を返す。
+// 電文の長さが第0節の全長と違う場合、読み取りが電文の末尾を越える場合、
+// メッシュ番号や日時が範囲外の場合は {"status": "error"} を返す。
 package main
 
 import (
@@ -69,16 +69,26 @@ func appendHundredths(b *strings.Builder, v int) {
 	}
 }
 
+func daysInMonth(y, mo int) int {
+	if mo == 2 && y%4 == 0 && (y%100 != 0 || y%400 == 0) {
+		return 29
+	}
+	return [...]int{31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}[mo-1]
+}
+
+// 実在する日時か
+func validTime(y, mo, d, h, mi int) bool {
+	return y >= 1 && mo >= 1 && mo <= 12 && d >= 1 && d <= daysInMonth(y, mo) &&
+		h <= 23 && mi <= 59
+}
+
+// 日時は validTime で確認済みであること
 func appendJst(b *strings.Builder, y, mo, d, h, mi int) {
 	h += 9
 	if h >= 24 {
 		h -= 24
-		dim := [...]int{31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}[mo-1]
-		if mo == 2 && y%4 == 0 && (y%100 != 0 || y%400 == 0) {
-			dim++
-		}
 		d++
-		if d > dim {
+		if d > daysInMonth(y, mo) {
 			d = 1
 			mo++
 			if mo > 12 {
@@ -228,7 +238,15 @@ func parseData(data []byte) string {
 	if n < 32 {
 		return errorJSON
 	}
+	// 第0節の全長と合わなければ、欠落や重複がある
+	if int(data[4])<<16|int(data[5])<<8|int(data[6]) != n {
+		return errorJSON
+	}
+	// 発表時刻は第1節の17オクテット目まで
 	section1Octet := int(data[8])<<16 | int(data[9])<<8 | int(data[10])
+	if section1Octet < 17 {
+		return errorJSON
+	}
 	center := "不明"
 	if data[13] == 34 {
 		center = "気象庁"
@@ -248,14 +266,22 @@ func parseData(data []byte) string {
 	for i := s3 + 7; i+1 < s4; i += 2 {
 		v := int(data[i])<<8 | int(data[i+1])
 		f, x, y := v>>14, (v>>8)&0x3f, v&0xff
-		if f == 1 && y == 0 && nWidths < 4 {
-			nv := int(data[i+2])<<8 | int(data[i+3])
-			if nv&0xff == 2 {
-				widths[nWidths] = 16
-			} else {
-				widths[nWidths] = 8
+		if f == 1 && y == 0 {
+			// 次の記述子が反復回数: (0,31,1)=8bit, (0,31,2)=16bit, (0,31,3)=8bit
+			nv := 0
+			if i+3 < s4 {
+				nv = int(data[i+2])<<8 | int(data[i+3])
 			}
-			nWidths++
+			if nv < 0x1f01 || nv > 0x1f03 {
+				return errorJSON // 幅が分からない
+			}
+			if nWidths < 4 {
+				widths[nWidths] = 8
+				if nv == 0x1f02 {
+					widths[nWidths] = 16
+				}
+				nWidths++
+			}
 		} else if f == 0 && x == 8 && y == 194 {
 			hasAux = true
 		}
@@ -291,8 +317,9 @@ func parseData(data []byte) string {
 	lat, lon := r.read(15), r.read(16)
 	depth, mag := r.read(14), r.read(7)
 
-	// 月は時刻の繰り上げで表引きに使うので先に確認する
-	if data[21] < 1 || data[21] > 12 || omo < 1 || omo > 12 {
+	iy, imo, id := 2000+int(data[20]), int(data[21]), int(data[22])
+	ih, imi := int(data[23]), int(data[24])
+	if !validTime(iy, imo, id, ih, imi) || !validTime(oy, omo, od, oh, omi) {
 		return errorJSON
 	}
 	var counts [128]int
@@ -306,8 +333,7 @@ func parseData(data []byte) string {
 	out.WriteString(`{"issue": {"creationCenter": "`)
 	out.WriteString(center)
 	out.WriteString(`", "dateTime": "`)
-	appendJst(&out, 2000+int(data[20]), int(data[21]), int(data[22]),
-		int(data[23]), int(data[24]))
+	appendJst(&out, iy, imo, id, ih, imi)
 	out.WriteString(`", "isTraining": `)
 	if isTraining {
 		out.WriteString("true")

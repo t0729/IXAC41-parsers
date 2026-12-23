@@ -17,8 +17,8 @@
 // - 1メッシュは「コード10桁 + '", "'」の14バイト固定長
 //
 // 時刻はBUFR内UTC→+9時間してJST。M127は "8+"、0は null。
-// 読み取りが電文の末尾を越える場合、メッシュ番号や月が範囲外の場合は
-// {"status": "error"} を返す。
+// 電文の長さが第0節の全長と違う場合、読み取りが電文の末尾を越える場合、
+// メッシュ番号や日時が範囲外の場合は {"status": "error"} を返す。
 
 use std::fmt::Write as _;
 
@@ -38,16 +38,25 @@ fn append_hundredths(out: &mut String, v: i32) {
     }
 }
 
+fn days_in_month(y: i32, mo: i32) -> i32 {
+    [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][(mo - 1) as usize]
+        + i32::from(mo == 2 && y % 4 == 0 && (y % 100 != 0 || y % 400 == 0))
+}
+
+/// 実在する日時か
+fn valid_time(y: i32, mo: i32, d: i32, h: i32, mi: i32) -> bool {
+    y >= 1 && (1..=12).contains(&mo) && d >= 1 && d <= days_in_month(y, mo)
+        && h <= 23 && mi <= 59
+}
+
+/// 日時は valid_time で確認済みであること
 fn append_jst(out: &mut String, mut y: i32, mut mo: i32, mut d: i32,
               mut h: i32, mi: i32) {
     h += 9;
     if h >= 24 {
         h -= 24;
-        let dim = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-            [(mo - 1) as usize]
-            + i32::from(mo == 2 && y % 4 == 0 && (y % 100 != 0 || y % 400 == 0));
         d += 1;
-        if d > dim {
+        if d > days_in_month(y, mo) {
             d = 1;
             mo += 1;
             if mo > 12 {
@@ -204,8 +213,16 @@ pub fn parse_data(data: &[u8]) -> String {
     if n < 32 {
         return ERROR.to_string();
     }
+    // 第0節の全長と合わなければ、欠落や重複がある
+    if ((data[4] as usize) << 16) | ((data[5] as usize) << 8) | data[6] as usize != n {
+        return ERROR.to_string();
+    }
+    // 発表時刻は第1節の17オクテット目まで
     let section1_octet =
         ((data[8] as usize) << 16) | ((data[9] as usize) << 8) | data[10] as usize;
+    if section1_octet < 17 {
+        return ERROR.to_string();
+    }
     let center = if data[13] == 34 { "気象庁" } else { "不明" };
     let s3 = 8 + section1_octet;
     if s3 + 11 > n {
@@ -225,10 +242,20 @@ pub fn parse_data(data: &[u8]) -> String {
     while i + 1 < s4 {
         let v = ((data[i] as u32) << 8) | data[i + 1] as u32;
         let (f, x, y) = (v >> 14, (v >> 8) & 0x3f, v & 0xff);
-        if f == 1 && y == 0 && n_widths < 4 {
-            let nv = ((data[i + 2] as u32) << 8) | data[i + 3] as u32;
-            widths[n_widths] = if nv & 0xff == 2 { 16 } else { 8 };
-            n_widths += 1;
+        if f == 1 && y == 0 {
+            // 次の記述子が反復回数: (0,31,1)=8bit, (0,31,2)=16bit, (0,31,3)=8bit
+            let nv = if i + 3 < s4 {
+                ((data[i + 2] as u32) << 8) | data[i + 3] as u32
+            } else {
+                0
+            };
+            if !(0x1f01..=0x1f03).contains(&nv) {
+                return ERROR.to_string(); // 幅が分からない
+            }
+            if n_widths < 4 {
+                widths[n_widths] = if nv == 0x1f02 { 16 } else { 8 };
+                n_widths += 1;
+            }
         } else if f == 0 && x == 8 && y == 194 {
             has_aux = true;
         }
@@ -265,8 +292,9 @@ pub fn parse_data(data: &[u8]) -> String {
     let depth = r.read(14);
     let mag = r.read(7);
 
-    // 月は時刻の繰り上げで表引きに使うので先に確認する
-    if !(1..=12).contains(&data[21]) || !(1..=12).contains(&omo) {
+    let (iy, imo, id) = (2000 + data[20] as i32, data[21] as i32, data[22] as i32);
+    let (ih, imi) = (data[23] as i32, data[24] as i32);
+    if !valid_time(iy, imo, id, ih, imi) || !valid_time(oy, omo, od, oh, omi) {
         return ERROR.to_string();
     }
     let meshes = match decode(&mut r, &widths) {
@@ -278,8 +306,7 @@ pub fn parse_data(data: &[u8]) -> String {
     out.push_str("{\"issue\": {\"creationCenter\": \"");
     out.push_str(center);
     out.push_str("\", \"dateTime\": \"");
-    append_jst(&mut out, 2000 + data[20] as i32, data[21] as i32,
-               data[22] as i32, data[23] as i32, data[24] as i32);
+    append_jst(&mut out, iy, imo, id, ih, imi);
     out.push_str("\", \"isTraining\": ");
     out.push_str(if is_training { "true" } else { "false" });
     out.push_str("}, \"earthquake\": {\"originTime\": \"");

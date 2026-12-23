@@ -29,9 +29,11 @@ JSON変換は含まない（純粋版は ixac41.py）。単体で動作する。
   （辞書＋ソート不要で震度の高い順に並ぶ。欠測127は除外）
 
 時刻・マグニチュード等はGeoJSONに出さない。エラー時は
-{"status": "error"}。
+{"status": "error"}。電文の長さが第0節の全長と違う場合、読み取りが
+電文の末尾を越える場合、メッシュ番号が範囲外の場合もエラーにする。
 """
 
+_ERROR = '{"status": "error"}'
 _COUNT_WIDTH = {(0, 31, 1): 8, (0, 31, 2): 16, (0, 31, 3): 8}
 # 震度の生値 -> JSON表記（0.1単位、127=欠測は使わない）
 _INTENSITY = [f"{i // 10}.{i % 10}" for i in range(127)]
@@ -62,8 +64,18 @@ def parse_geojson(data):
     """BUFR -> GeoJSON文字列。震度ごとにMultiPolygonへ集約し、
     欠測（null）は除外する。座標は [経度, 緯度]、小数6桁固定、
     リングは南西→南東→北東→北西→南西。"""
+    try:
+        return _parse(data)
+    except (IndexError, KeyError, ValueError):
+        # 欠けた電文、想定外の記述子など
+        return _ERROR
+
+
+def _parse(data):
     if data[0:4] != b"BUFR" or data[-4:] != b"7777":
-        return '{"status": "error"}'
+        return _ERROR
+    if int.from_bytes(data[4:7], "big") != len(data):  # 全長が合わない
+        return _ERROR
 
     section1_octet = int.from_bytes(data[8:11])
     section3_start = 8 + section1_octet
@@ -78,13 +90,12 @@ def parse_geojson(data):
         for i, d in enumerate(descriptors)
         if d[0] == 1 and d[2] == 0
     ]
-    w_table, w_mesh2, w_mesh3, w_quarter = count_widths
+    w_table, w_mesh2, w_mesh3, w_quarter = count_widths[:4]
     has_aux = (0, 8, 194) in descriptors
 
     section4_start = section3_start + section3_octet
-    section4_octet = int.from_bytes(
-        data[section4_start:section4_start + 3])
-    buf = data[section4_start + 4:section4_start + section4_octet]
+    # 末尾の "7777" の直前まで。越えて読むと IndexError になる
+    buf = data[section4_start + 4:-4]
     idx = 0
     acc = 0
     accbits = 0
@@ -135,11 +146,15 @@ def parse_geojson(data):
         p1_lon = read(7)
         p2_lat = read(4)
         p2_lon = read(4)
+        if p1_lat > 99 or p1_lon > 99 or p2_lat > 9 or p2_lon > 9:
+            return _ERROR
         lat_base = p1_lat * 320 + p2_lat * 40
         lon_base = p1_lon * 320 + p2_lon * 40
         for _ in range(read(w_mesh3)):
             p3_lat = read(4)
             p3_lon = read(4)
+            if p3_lat > 9 or p3_lon > 9:
+                return _ERROR
             lat3 = lat_base + p3_lat * 4
             lon3 = lon_base + p3_lon * 4
             for _ in range(read(w_quarter)):

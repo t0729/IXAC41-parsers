@@ -18,7 +18,8 @@
 //
 // 時刻はBUFR内UTCなので+9時間してJSTで出す（気象庁仕様No.40102）。
 // マグニチュード127は "8+"、0は null。エラー時は {"status": "error"}。
-// 読み取りが電文の末尾を越える場合と、メッシュ番号が範囲外の場合もエラーにする。
+// 電文の長さが第0節の全長と違う場合、読み取りが電文の末尾を越える場合、
+// メッシュ番号や日時が範囲外の場合もエラーにする。
 
 const ERROR = '{"status": "error"}';
 
@@ -60,12 +61,28 @@ function fmtHundredths(v) {
   return sign + ip + "." + PAD2[fp];
 }
 
-// UTCの年月日時分に+9時間して "YYYY-MM-DD HH:MM" にする
+function daysInMonth(y, mo) {
+  if (mo === 2) return y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0) ? 29 : 28;
+  return mo === 4 || mo === 6 || mo === 9 || mo === 11 ? 30 : 31;
+}
+
+// UTCの年月日時分に+9時間して "YYYY-MM-DD HH:MM" にする。
+// 存在しない日時なら null（Date.UTC は繰り上げてしまうので使わない）
 function fmtJst(y, mo, d, h, mi) {
-  const dt = new Date(Date.UTC(y, mo - 1, d, h + 9, mi));
-  return dt.getUTCFullYear() + "-" + PAD2[dt.getUTCMonth() + 1] + "-" +
-    PAD2[dt.getUTCDate()] + " " + PAD2[dt.getUTCHours()] + ":" +
-    PAD2[dt.getUTCMinutes()];
+  if (y < 1 || mo < 1 || mo > 12 || d < 1 || d > daysInMonth(y, mo) ||
+      h > 23 || mi > 59) {
+    return null;
+  }
+  h += 9;
+  if (h >= 24) {
+    h -= 24;
+    if (++d > daysInMonth(y, mo)) {
+      d = 1;
+      if (++mo > 12) { mo = 1; y++; }
+    }
+  }
+  return String(y).padStart(4, "0") + "-" + PAD2[mo] + "-" + PAD2[d] + " " +
+    PAD2[h] + ":" + PAD2[mi];
 }
 
 // ビット位置 bp から bits（最大16）ビット読む
@@ -137,19 +154,23 @@ function writeCodes(view, nBlocks) {
 
 export function parseData(data) {
   const len = data.length;
-  if (len < 8 ||
+  if (len < 32 ||
       data[0] !== 0x42 || data[1] !== 0x55 || data[2] !== 0x46 ||
       data[3] !== 0x52 ||
       data[len - 4] !== 0x37 || data[len - 3] !== 0x37 ||
       data[len - 2] !== 0x37 || data[len - 1] !== 0x37) {
     return ERROR;
   }
+  // 第0節の全長と合わなければ、欠落や重複がある
+  if (((data[4] << 16) | (data[5] << 8) | data[6]) !== len) return ERROR;
 
-  // 第1節
+  // 第1節（発表時刻は17オクテット目まで）
   const section1Octet = (data[8] << 16) | (data[9] << 8) | data[10];
+  if (section1Octet < 17) return ERROR;
   const center = data[13] === 34 ? "気象庁" : "不明";
   const issueTime = fmtJst(2000 + data[20], data[21], data[22],
     data[23], data[24]);
+  if (issueTime === null) return ERROR;
 
   // 第3節: 反復回数のビット幅と津波時補助表現の有無だけ取る
   const s3 = 8 + section1Octet;
@@ -162,7 +183,9 @@ export function parseData(data) {
     const v = (data[i] << 8) | data[i + 1];
     if ((v & 0xc0ff) === 0x4000) {
       // 次の記述子が反復回数: (0,31,1)=8bit, (0,31,2)=16bit, (0,31,3)=8bit
-      widths.push(data[i + 3] === 2 ? 16 : 8);
+      const nv = i + 3 < s4 ? (data[i + 2] << 8) | data[i + 3] : 0;
+      if (nv < 0x1f01 || nv > 0x1f03) return ERROR; // 幅が分からない
+      widths.push(nv === 0x1f02 ? 16 : 8);
     } else if (v === 0x08c2) { // (0,8,194)
       hasAux = true;
     }
@@ -180,6 +203,7 @@ export function parseData(data) {
   const isTraining = read(data, bp, 7) === 1 ? "true" : "false";
   const originTime = fmtJst(read(data, bp + 7, 12), read(data, bp + 19, 4),
     read(data, bp + 23, 6), read(data, bp + 29, 5), read(data, bp + 34, 6));
+  if (originTime === null) return ERROR;
   const code = read(data, bp + 40, 10);
   bp += 50;
   let auxS = "";

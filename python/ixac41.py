@@ -22,7 +22,8 @@ GeoJSON変換は含まない（GeoJSON版は ixac41_geojson.py）。
 
 時刻はBUFR内UTCなので+9時間してJSTで出す（気象庁仕様No.40102）。
 マグニチュード127は "8+"、0は null。エラー時は {"status": "error"}。
-読み取りが電文の末尾を越える場合、メッシュ番号や日時が範囲外の場合もエラーにする。
+電文の長さが第0節の全長と違う場合、読み取りが電文の末尾を越える場合、
+メッシュ番号や日時が範囲外の場合もエラーにする。
 """
 from datetime import datetime, timedelta
 
@@ -60,6 +61,8 @@ def parse_data(data):
 
 def _parse(data):
     if data[0:4] != b"BUFR" or data[-4:] != b"7777":
+        return _ERROR
+    if int.from_bytes(data[4:7], "big") != len(data):  # 全長が合わない
         return _ERROR
 
     # 第1節
@@ -166,10 +169,10 @@ def _parse(data):
 
     parts = [
         '{"issue": {"creationCenter": "', center,
-        '", "dateTime": "', issue_dt.strftime("%Y-%m-%d %H:%M"),
+        '", "dateTime": "', issue_dt.isoformat(" ", "minutes"),
         '", "isTraining": ', is_training,
         '}, "earthquake": {"originTime": "',
-        origin_dt.strftime("%Y-%m-%d %H:%M"),
+        origin_dt.isoformat(" ", "minutes"),
         '", "hypocenter": {"code": ', code_s,
         ', "latitude": ', lat_s,
         ', "longitude": ', lon_s,
